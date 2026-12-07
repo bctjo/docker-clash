@@ -1156,10 +1156,11 @@ read_settings() {
 
 generate_config() {
     local sub_file="$1" target_file="$2" builtin_enabled="$3"
+    local settings_file="${4:-$SETTINGS_PUBLIC}"
     local -a args=()
     [[ "$builtin_enabled" != "true" ]] || args+=(--template "$BUILTIN_RULE_FILE")
     python3 /opt/scripts/config_tool.py --subscription "$sub_file" --output "$target_file" \
-        --secret-file "$PORTAL_STATE_FILE" --settings-file "$SETTINGS_PUBLIC" --ports "$(jq -nc \
+        --secret-file "$PORTAL_STATE_FILE" --settings-file "$settings_file" --ports "$(jq -nc \
           --argjson port "$CLASH_HTTP_PORT" --argjson socks "$CLASH_SOCKS_PORT" \
           --argjson mixed "$CLASH_MIXED_PORT" --argjson tproxy "$CLASH_TPROXY_PORT" \
           --arg controller "$DASH_BIND_ADDRESS:$DASH_PORT" \
@@ -1182,11 +1183,10 @@ auto_update_loop() {
     local settings_snapshot settings_request_id settings_error previous_proxy_auth proxy_auth
 
     # 初始化基线，避免容器启动后首次轮询被误判为“文件变更”
-    if [[ -f "$SETTINGS_PUBLIC" ]]; then
-        mtime=$(sha256sum "$SETTINGS_PUBLIC" | cut -d' ' -f1)
+    if [[ -f "$SETTINGS_FILE" ]]; then
+        mtime=$(sha256sum "$SETTINGS_FILE" | cut -d' ' -f1)
         last_settings_mtime="$mtime"
-        cp "$SETTINGS_PUBLIC" "$SETTINGS_FILE"
-        IFS='|' read -r enabled interval_minutes builtin_enabled <<< "$(read_settings)"
+        IFS='|' read -r enabled interval_minutes builtin_enabled <<< "$(read_settings "$SETTINGS_FILE")"
         prev_builtin_enabled="$builtin_enabled"
         proxy_auth=$(jq -c '[(has("proxyUsername") or has("proxyPassword")), .proxyUsername // "", .proxyPassword // ""]' "$SETTINGS_FILE")
     fi
@@ -1219,13 +1219,10 @@ auto_update_loop() {
                     log "Invalid settings rejected."
                     continue
                 fi
-                cp "$settings_snapshot" "$SETTINGS_FILE"
-                chmod 600 "$SETTINGS_FILE"
                 previous_proxy_auth="$proxy_auth"
                 proxy_auth=$(jq -c '[(has("proxyUsername") or has("proxyPassword")), .proxyUsername // "", .proxyPassword // ""]' "$settings_snapshot")
                 prev_builtin_enabled="$builtin_enabled"
                 IFS='|' read -r enabled interval_minutes builtin_enabled <<< "$(read_settings "$settings_snapshot")"
-                rm -f "$settings_snapshot"
                 log "Auto update settings changed: enabled=$enabled interval=${interval_minutes}m builtin=$builtin_enabled"
                 next_run=0
                 if [[ "$builtin_enabled" != "$prev_builtin_enabled" || "$proxy_auth" != "$previous_proxy_auth" ]]; then
@@ -1234,14 +1231,18 @@ auto_update_loop() {
                         log "Settings applied successfully."
                     else
                         log "WARNING: Failed to apply settings immediately."
+                        IFS='|' read -r enabled interval_minutes builtin_enabled <<< "$(read_settings "$SETTINGS_FILE")"
+                        proxy_auth="$previous_proxy_auth"
                     fi
                 else
-                    if portal_config sync --section settings >/dev/null; then
+                    if cp "$settings_snapshot" "$SETTINGS_FILE" && chmod 600 "$SETTINGS_FILE" &&
+                       portal_config sync --section settings >/dev/null; then
                         write_task_status "$settings_request_id" success "设置已保存"
                     else
                         write_task_status "$settings_request_id" failed "无法保存设置，请检查数据目录权限"
                     fi
                 fi
+                rm -f "$settings_snapshot"
             fi
         fi
 
@@ -1404,6 +1405,7 @@ reload_clash_via_api() {
 }
 
 restore_applied_selection() {
+    local settings_snapshot="$1" settings_signature="$2"
     [[ -s "$APPLIED_STATE_FILE" ]] || return 0
     local applied_url old_builtin idx
     applied_url=$(jq -r '.url' "$APPLIED_STATE_FILE")
@@ -1415,17 +1417,48 @@ restore_applied_selection() {
             break
         fi
     done
-    if [[ -s "$SETTINGS_PUBLIC" && "${settings_signature:-}" == "$(sha256sum "$SETTINGS_PUBLIC" | cut -d' ' -f1)" ]]; then
+    if [[ "${SUBS_URLS_ARRAY[$ACTIVE_SUB_INDEX]}" != "$applied_url" && -s "$SUBSCRIPTIONS_FILE" &&
+          "$SUBS_SOURCE_HASH" == "$(sha256sum "$SUBSCRIPTIONS_PUBLIC" | cut -d' ' -f1)" ]]; then
+        cp "$SUBSCRIPTIONS_FILE" "$SUBSCRIPTIONS_PUBLIC.tmp" &&
+            [[ "$SUBS_SOURCE_HASH" == "$(sha256sum "$SUBSCRIPTIONS_PUBLIC" | cut -d' ' -f1)" ]] &&
+            mv "$SUBSCRIPTIONS_PUBLIC.tmp" "$SUBSCRIPTIONS_PUBLIC" &&
+            ensure_public_file_readable "$SUBSCRIPTIONS_PUBLIC"
+    fi
+    if [[ -s "$SETTINGS_PUBLIC" && "$settings_signature" == "$(sha256sum "$SETTINGS_PUBLIC" | cut -d' ' -f1)" ]]; then
         jq --argjson builtin "$old_builtin" --slurpfile applied "$APPLIED_STATE_FILE" \
             '.builtinEnabled=$builtin |
              if $applied[0].proxyAuthConfigured then
                .proxyUsername=$applied[0].proxyUsername | .proxyPassword=$applied[0].proxyPassword
-             else del(.proxyUsername,.proxyPassword) end | del(.requestId)' "$SETTINGS_PUBLIC" > "$SETTINGS_PUBLIC.tmp"
-        mv "$SETTINGS_PUBLIC.tmp" "$SETTINGS_PUBLIC"
-        ensure_public_file_readable "$SETTINGS_PUBLIC"
-        cp "$SETTINGS_PUBLIC" "$SETTINGS_FILE"
-        chmod 600 "$SETTINGS_FILE"
+             else del(.proxyUsername,.proxyPassword) end | del(.requestId)' "$settings_snapshot" > "$SETTINGS_PUBLIC.tmp" &&
+            [[ "$settings_signature" == "$(sha256sum "$SETTINGS_PUBLIC" | cut -d' ' -f1)" ]] &&
+            mv "$SETTINGS_PUBLIC.tmp" "$SETTINGS_PUBLIC" &&
+            ensure_public_file_readable "$SETTINGS_PUBLIC" &&
+            cp "$SETTINGS_PUBLIC" "$SETTINGS_FILE" && chmod 600 "$SETTINGS_FILE"
     fi
+}
+
+apply_config_candidate() {
+    local stage="$1" candidate="$2" mode="$3"
+    if [[ -f "$CONFIG_FILE" ]]; then
+        cp -p "$CONFIG_FILE" "$stage/previous.yaml" || return 1
+    fi
+    mv "$candidate" "$CONFIG_FILE" || return 1
+    if { [[ "$mode" == initial ]] || reload_clash_via_api; } &&
+       mv "$stage/applied-state.json" "$APPLIED_STATE_FILE"; then
+        return 0
+    fi
+
+    if [[ -f "$stage/previous.yaml" ]]; then
+        if ! mv "$stage/previous.yaml" "$CONFIG_FILE" ||
+           { [[ "$mode" != initial ]] && ! reload_clash_via_api; }; then
+            log "WARNING: Failed to restore previous configuration."
+            return 2
+        fi
+    elif ! rm -f "$CONFIG_FILE" || [[ "$mode" != initial ]]; then
+        log "WARNING: No previous configuration could be restored."
+        return 2
+    fi
+    return 1
 }
 
 update_geodata_resources() {
@@ -1482,11 +1515,12 @@ update_resources() (
     local mode="${1:-update}" scope="${2:-active}" request_id="${3:-}" expected_subs="${4:-}" expected_settings="${5:-}"
     local require_download="${6:-false}"
     local upload_source="${7:-}"
-    local lock_fd stage active cache candidate builtin idx header downloaded=false failures=0 subs_signature settings_signature
+    local lock_fd stage active cache candidate builtin idx header downloaded=false failures=0
+    local subs_signature settings_signature settings_snapshot candidate_hash apply_result=0
     local active_local=false
     local -a targets=()
-    exec {lock_fd}>/tmp/clash_update.lock
-    flock "$lock_fd"
+    exec {lock_fd}>"/tmp/clash_update.lock" || return 1
+    flock "$lock_fd" || return 1
     stage=$(mktemp -d "$CONFIG_DIR/.update.XXXXXX") || return 1
     trap '
         result=$?
@@ -1501,9 +1535,11 @@ update_resources() (
         write_task_status "$request_id" failed "没有可用订阅"
         return 1
     fi
-    IFS='|' read -r _ _ builtin <<< "$(read_settings)"
+    settings_snapshot="$stage/input-settings.json"
+    cp "$SETTINGS_PUBLIC" "$settings_snapshot" || return 1
+    IFS='|' read -r _ _ builtin <<< "$(read_settings "$settings_snapshot")"
     subs_signature="$SUBS_SOURCE_HASH"
-    settings_signature=$(sha256sum "$SETTINGS_PUBLIC" | cut -d' ' -f1)
+    settings_signature=$(sha256sum "$settings_snapshot" | cut -d' ' -f1)
     if [[ ( -n "$expected_subs" && "$expected_subs" != "$subs_signature" ) || ( -n "$expected_settings" && "$expected_settings" != "$settings_signature" ) ]]; then
         write_task_status "$request_id" failed "设置已发生变化，请重试"
         return 1
@@ -1525,7 +1561,8 @@ update_resources() (
     for idx in "${targets[@]}"; do
         header="$stage/$idx.headers"
         if curl_subscription "${SUBS_URLS_ARRAY[$idx]}" "$header" "$stage/$idx.sub" "$SUBSCR_DOWNLOAD_MAX_TIME" && [[ -s "$stage/$idx.sub" ]]; then
-            if generate_config "$stage/$idx.sub" "$stage/$idx.yaml" "$builtin" && validate_generated_config "$stage/$idx.yaml"; then
+            if generate_config "$stage/$idx.sub" "$stage/$idx.yaml" "$builtin" "$settings_snapshot" &&
+               validate_generated_config "$stage/$idx.yaml"; then
                 SUBS_UPDATED_ARRAY[$idx]=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')
                 SUBS_ERRORS_ARRAY[$idx]=""
                 SUBS_NAMES_ARRAY[$idx]=$(derive_subscription_name "${SUBS_URLS_ARRAY[$idx]}" "$header")
@@ -1553,17 +1590,21 @@ update_resources() (
         local active_error="${SUBS_ERRORS_ARRAY[$active]:-当前订阅更新失败}"
         load_subscriptions "$stage/input-subs.json" || true
         SUBS_ERRORS_ARRAY[$active]="$active_error"
-        write_subscriptions_state "$SUBSCRIPTIONS_FILE"
-        [[ "$mode" != "switch" ]] || restore_applied_selection
+        if [[ "$mode" == switch ]]; then
+            restore_applied_selection "$settings_snapshot" "$settings_signature" || true
+        elif [[ -z "$SUBS_REQUEST_ID" ]]; then
+            write_subscriptions_state "$SUBSCRIPTIONS_FILE" || true
+        fi
         write_task_status "$request_id" failed "当前订阅下载或校验失败，已保留原配置"
         return 1
     fi
     candidate="$stage/candidate.yaml"
-    local source="${upload_source:-$cache}"
-    [[ ! -s "$stage/$active.sub" ]] || source="$stage/$active.sub"
-    if ! generate_config "$source" "$candidate" "$builtin" || ! validate_generated_config "$candidate"; then
-        [[ "$mode" == "initial" ]] || restore_applied_selection
-        write_task_status "$request_id" failed "配置校验失败，已恢复原选择和配置"
+    if [[ "$downloaded" == true ]]; then
+        candidate="$stage/$active.yaml"
+    elif ! generate_config "${upload_source:-$cache}" "$candidate" "$builtin" "$settings_snapshot" ||
+         ! validate_generated_config "$candidate"; then
+        [[ "$mode" == initial ]] || restore_applied_selection "$settings_snapshot" "$settings_signature" || true
+        write_task_status "$request_id" failed "配置校验失败，已保留原配置"
         return 1
     fi
     if [[ "$active_local" == true ]]; then
@@ -1571,6 +1612,13 @@ update_resources() (
         SUBS_ERRORS_ARRAY[$active]=""
         cache_subscription_info_unknown_for_index "$active" "本地 YAML 文件不提供流量信息"
     fi
+    # Stage the record of the exact inputs used to build the validated candidate.
+    candidate_hash=$(sha256sum < "$candidate") || return 1
+    jq -n --arg url "${SUBS_URLS_ARRAY[$active]}" --arg configSha256 "${candidate_hash%% *}" \
+        --argjson builtin "$builtin" --slurpfile settings "$settings_snapshot" \
+        '{url:$url,configSha256:$configSha256,builtinEnabled:$builtin,proxyAuthConfigured:($settings[0] | has("proxyUsername") or has("proxyPassword")),proxyUsername:($settings[0].proxyUsername // ""),
+          proxyPassword:($settings[0].proxyPassword // "")}' > "$stage/applied-state.json" || return 1
+    chmod 600 "$stage/applied-state.json" || return 1
     if [[ "$subs_signature" != "$(sha256sum "$SUBSCRIPTIONS_PUBLIC" | cut -d' ' -f1)" || "$settings_signature" != "$(sha256sum "$SETTINGS_PUBLIC" | cut -d' ' -f1)" ]]; then
         write_task_status "$request_id" failed "校验期间设置发生变化，请重试"
         return 1
@@ -1578,20 +1626,18 @@ update_resources() (
     if [[ -n "$upload_source" ]]; then
         mv "$upload_source" "$cache" || return 1
     fi
-    if [[ -f "$CONFIG_FILE" ]]; then cp "$CONFIG_FILE" "$stage/previous.yaml" || return 1; fi
-    cp "$candidate" "$CONFIG_FILE.new" || return 1
-    mv "$CONFIG_FILE.new" "$CONFIG_FILE" || return 1
-    if [[ "$mode" != "initial" ]] && ! reload_clash_via_api; then
-        if [[ -f "$stage/previous.yaml" ]]; then
-            mv "$stage/previous.yaml" "$CONFIG_FILE"
-            reload_clash_via_api || log "WARNING: Failed to reload previous configuration."
-        else
-            rm -f "$CONFIG_FILE"
+    apply_config_candidate "$stage" "$candidate" "$mode" || apply_result=$?
+    if [[ "$apply_result" -ne 0 ]]; then
+        if [[ "$mode" != initial ]]; then
+            load_subscriptions "$stage/input-subs.json" || true
+            SUBS_ERRORS_ARRAY[$active]="配置应用失败，已保留原缓存"
+            restore_applied_selection "$settings_snapshot" "$settings_signature" || true
         fi
-        load_subscriptions "$stage/input-subs.json" || true
-        SUBS_ERRORS_ARRAY[$active]="配置应用失败，已保留原缓存"
-        restore_applied_selection
-        write_task_status "$request_id" failed "配置应用失败，已恢复原配置"
+        if [[ "$apply_result" -eq 2 ]]; then
+            write_task_status "$request_id" failed "配置应用失败，无法确认原配置已恢复，请检查容器日志"
+        else
+            write_task_status "$request_id" failed "配置应用失败，已保留原配置"
+        fi
         return 1
     fi
     for idx in "${targets[@]}"; do
@@ -1599,14 +1645,9 @@ update_resources() (
         mv "$stage/$idx.sub" "$(subscription_cache_file_by_index "$idx")" || return 1
     done
     cp "$cache" "$DEBUG_RAW_CONFIG" || return 1
-    jq -n --arg url "${SUBS_URLS_ARRAY[$active]}" --argjson builtin "$builtin" --slurpfile settings "$SETTINGS_PUBLIC" \
-        '{url:$url,builtinEnabled:$builtin,proxyAuthConfigured:($settings[0] | has("proxyUsername") or has("proxyPassword")),proxyUsername:($settings[0].proxyUsername // ""),
-          proxyPassword:($settings[0].proxyPassword // "")}' > "$APPLIED_STATE_FILE.tmp" || return 1
-    chmod 600 "$APPLIED_STATE_FILE.tmp" || return 1
-    mv "$APPLIED_STATE_FILE.tmp" "$APPLIED_STATE_FILE" || return 1
     write_subscriptions_state "$SUBSCRIPTIONS_FILE" || return 1
     if [[ "$settings_signature" == "$(sha256sum "$SETTINGS_PUBLIC" | cut -d' ' -f1)" ]]; then
-        cp "$SETTINGS_PUBLIC" "$SETTINGS_FILE" || return 1
+        cp "$settings_snapshot" "$SETTINGS_FILE" || return 1
     fi
     if [[ "$mode" != "initial" ]] && ! portal_config sync >/dev/null; then
         write_task_status "$request_id" failed "无法持久化配置，请检查数据目录权限"
