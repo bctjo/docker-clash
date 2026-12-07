@@ -133,6 +133,7 @@ with tempfile.TemporaryDirectory(prefix='clash-setup-fresh-') as directory:
         origin, request, state, task = portal_client(container)
         state('pending', True, True)
         assert request('/')[0] == 200
+        assert request('/index.js') == (200, (ROOT / 'portal' / 'index.js').read_bytes())
         assert request('/setup.css')[0] == request('/setup.js')[0] == 200
         assert docker('exec', container, 'bash', '/opt/scripts/healthcheck.sh') == ''
         assert_gate(request)

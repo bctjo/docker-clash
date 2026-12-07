@@ -109,7 +109,7 @@ RUN set -eux; \
 
 # 快捷入口页面
 COPY portal/index.html /opt/portal/index.html
-COPY portal/setup.css portal/setup.js /opt/portal/
+COPY portal/index.js portal/setup.css portal/setup.js /opt/portal/
 COPY portal/vendor /opt/portal/vendor
 COPY nginx/portal.conf /etc/nginx/conf.d/portal.conf
 

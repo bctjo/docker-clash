@@ -1,7 +1,10 @@
+const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const {spawnSync} = require('node:child_process');
 const html = fs.readFileSync('portal/index.html', 'utf8');
+const homepage = fs.readFileSync('portal/index.js', 'utf8');
+assert.match(html, /<script src="\.\/config\.js"><\/script>[\s\S]*<script type="module" src="\.\/index\.js"><\/script>/);
 for (const [index, match] of [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)].entries()) {
   if (!match[2].trim()) continue;
   if (/type="module"/.test(match[1])) {
@@ -9,14 +12,13 @@ for (const [index, match] of [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/sc
     if (result.status !== 0) throw new Error(result.stderr);
   } else new vm.Script(match[2], {filename: `portal-script-${index}.js`});
 }
-const setup = spawnSync(process.execPath, ['--check', '--input-type=module'], {
-  input: fs.readFileSync('portal/setup.js', 'utf8'), encoding: 'utf8'
-});
-if (setup.status !== 0) throw new Error(setup.stderr);
+for (const [file, source] of [['index.js', homepage], ['setup.js', fs.readFileSync('portal/setup.js', 'utf8')]]) {
+  const result = spawnSync(process.execPath, ['--check', '--input-type=module'], {input: source, encoding: 'utf8'});
+  if (result.status !== 0) throw new Error(file + '\n' + result.stderr);
+}
 console.log('Frontend scripts passed syntax checks');
 
-const assert = require('node:assert/strict');
-const connectionCode = html.slice(html.indexOf('      const portalPort = window.location.port'), html.indexOf('      const mixedProxyEl ='));
+const connectionCode = homepage.slice(homepage.indexOf('const portalPort = window.location.port'), homepage.indexOf('const mixedProxyEl ='));
 assert.ok(connectionCode.includes('const fillConnectionInfo'));
 for (const address of ['http://localhost:9090', 'http://example.com:18080', 'https://portal.example.com', 'https://portal.example.com:8443', 'http://[::1]:18080']) {
   const location = new URL(address);
@@ -49,7 +51,7 @@ for (const address of ['http://localhost:9090', 'http://example.com:18080', 'htt
 console.log('PASS: dashboard links follow public HTTP/HTTPS origin and port; homepage hides API credentials');
 
 async function checkLatency() {
-  const select = (from, to) => html.slice(html.indexOf(from), html.indexOf(to, html.indexOf(from)));
+  const select = (from, to) => homepage.slice(homepage.indexOf(from), homepage.indexOf(to, homepage.indexOf(from)));
   const elements = new Map();
   const document = {getElementById(id) {
     if (!elements.has(id)) elements.set(id, {
