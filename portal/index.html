@@ -460,11 +460,10 @@
         { key: 'tmdb', name: 'TMDB' },
         { key: 'baidu', name: '百度' }
       ];
-      const latencyCache = {
-        browser: [],
-        router: []
+      const latencyViews = {
+        browser: { cache: null, cacheRead: 0, pending: false, progress: null, error: '' },
+        router: { cache: null, cacheRead: 0, pending: false, progress: null, error: '' }
       };
-      let latencyRefreshing = false;
       let latencyMode = localStorage.getItem(latencyModeStorageKey);
       if (latencyMode !== 'router' && latencyMode !== 'browser') {
         latencyMode = 'browser';
@@ -493,23 +492,47 @@
         return '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5.2" r="2.3" fill="#2563eb"></circle><circle cx="6.8" cy="8.8" r="2.1" fill="#2563eb"></circle><circle cx="17.2" cy="8.8" r="2.1" fill="#2563eb"></circle><ellipse cx="12" cy="15.4" rx="5.1" ry="4.2" fill="#2563eb"></ellipse></svg>';
       };
 
-      const renderLatencyItems = (sites = [], pending = false, mode = latencyMode) => {
-        if (!sites.length) {
-          sites = latencyCache[mode];
-        }
-        if (!sites.length) {
-          sites = defaultLatencySites;
-        }
-        latencyGrid.innerHTML = sites.map((site) => {
-          const hasLatency = Number.isFinite(site.latencyMs) && site.latencyMs >= 0;
-          const failed = site.reachable === false;
-          const latencyText = pending ? '检测中…' : hasLatency ? `${site.latencyMs} ms` : failed ? '超时' : '待检测';
-          const status = pending ? '' : failed ? 'error' : site.reachable === true ? 'success' : '';
-          const logo = latencyLogoSvg(site.key);
+      const latencyErrorLabels = {
+        timeout: '超时',
+        'dns-error': 'DNS 解析失败',
+        'connection-error': '连接失败'
+      };
+
+      const renderLatency = () => {
+        const { cache, pending, progress, error } = latencyViews[latencyMode];
+        refreshLatencyBtn.disabled = pending;
+        latencyRefreshLabel.textContent = pending ? '检测中…' : '重新检测';
+        showFeedback(latencyFeedback, error, true);
+        latencyGrid.innerHTML = defaultLatencySites.map(({ key, name }) => {
+          const fresh = progress?.sites?.find((site) => site.key === key);
+          const cached = cache?.sites?.find((site) => site.key === key && site.reachable != null);
+          const site = fresh || cached;
+          const hasLatency = Number.isFinite(site?.latencyMs) && site.latencyMs >= 0;
+          const duration = hasLatency ? `${site.latencyMs} ms` : '';
+          let value = pending ? '检测中…' : '待检测';
+          let status = '';
+          let detail = '';
+          if (site) {
+            const httpError = site.status ? site.status === 'http-error' : /^[45]\d{2}$/.test(site.httpCode);
+            if (httpError) {
+              value = `HTTP ${site.httpCode}${duration ? ` · ${duration}` : ''}`;
+              status = 'error';
+            } else if (site.reachable === true) {
+              value = duration ? `正常 · ${duration}` : '正常';
+              status = 'success';
+            } else {
+              value = latencyErrorLabels[site.status] || '检测失败';
+              status = 'error';
+            }
+            const time = site.checkedAtShanghai || cache?.checkedAtShanghai;
+            const label = fresh ? '' : !site.status ? '旧版缓存' : pending ? '上次' : '缓存';
+            detail = [label, time].filter(Boolean).join(' · ');
+          }
           return `
             <li class="latency-item">
-              <span class="latency-site"><span class="latency-logo">${logo}</span>${escapeHtml(site.name || '—')}</span>
-              <span class="latency-value" data-status="${status}">${latencyText}</span>
+              <span class="latency-site"><span class="latency-logo">${latencyLogoSvg(key)}</span>${escapeHtml(name)}</span>
+              <span class="latency-value" data-status="${status}">${escapeHtml(value)}</span>
+              ${detail ? `<span class="latency-time">${escapeHtml(detail)}</span>` : ''}
             </li>`;
         }).join('');
       };
@@ -800,23 +823,21 @@
         }
       };
 
-      const fetchLatency = async (mode = latencyMode, expectedRequestId = '') => {
-        const jsonPath = expectedRequestId ? `/tasks/${expectedRequestId}.json` : (mode === 'router' ? '/latency-router.json' : '/latency-browser.json');
+      const fetchLatencyCache = async (mode) => {
+        const view = latencyViews[mode];
+        const read = ++view.cacheRead;
         try {
-          const res = await fetchWithAuth(`${jsonPath}?t=${Date.now()}`, { cache: 'no-store' });
-          if (!res.ok) throw new Error('latency');
+          const res = await fetchWithAuth(`/latency-${mode}.json`, { cache: 'no-store' });
+          if (!res.ok) return;
           const data = await res.json();
-          if (expectedRequestId && data.requestId !== expectedRequestId) return null;
-          const sites = Array.isArray(data.sites) ? data.sites : [];
-          if (sites.length) {
-            latencyCache[mode] = sites;
+          if (read !== view.cacheRead || data.mode !== mode || !Array.isArray(data.sites)) return;
+          if ((data.checkedAtEpoch ?? 0) >= (view.cache?.checkedAtEpoch ?? 0)) {
+            view.cache = data;
+            if (data.checkedAtEpoch > view.progress?.checkedAtEpoch) view.progress = null;
           }
-          if (mode === latencyMode) {
-            renderLatencyItems(sites, false, mode);
-          }
-          return data;
-        } catch (err) {
-          return null;
+          if (mode === latencyMode) renderLatency();
+        } catch {
+          // Keep any results already displayed when the cache cannot be read.
         }
       };
 
@@ -867,48 +888,60 @@
 
       updateBtn.addEventListener('click', triggerUpdate);
 
-      const toggleLatencyMode = async () => {
+      latencyModeBtn.addEventListener('click', () => {
         latencyMode = latencyMode === 'router' ? 'browser' : 'router';
         localStorage.setItem(latencyModeStorageKey, latencyMode);
         applyLatencyModeUI();
-        if (latencyRefreshing) renderLatencyItems([], true);
-        await triggerLatencyRefresh();
-      };
-
-      latencyModeBtn.addEventListener('click', toggleLatencyMode);
+        renderLatency();
+        fetchLatencyCache(latencyMode);
+      });
 
       const triggerLatencyRefresh = async () => {
-        if (latencyRefreshing || refreshLatencyBtn.disabled) return;
-        const refreshMode = latencyMode;
+        const mode = latencyMode;
+        const view = latencyViews[mode];
+        if (view.pending) return;
         const requestId = `${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
-        latencyRefreshing = true;
-        refreshLatencyBtn.disabled = true;
-        latencyRefreshLabel.textContent = '检测中…';
-        showFeedback(latencyFeedback);
-        renderLatencyItems([], true, refreshMode);
+        view.pending = true;
+        view.progress = null;
+        view.error = '';
+        renderLatency();
         try {
-          const refreshPath = `/requests/latency-${refreshMode}/${requestId}`;
-          const res = await fetchWithAuth(refreshPath, { method: 'PUT', body: '1' });
+          const res = await fetchWithAuth(`/requests/latency-${mode}/${requestId}`, { method: 'PUT', body: '1' });
           if (!res.ok) throw new Error('无法发起延时检测，请重试。');
-          for (let i = 0; i < 180; i += 1) {
-            await sleep(1000);
-            const data = await fetchLatency(refreshMode, requestId);
-            if (!data) continue;
-            if (data.state === 'failed' || data.error) throw new Error(data.message || data.error || '延时检测失败。');
-            return;
+          const deadline = Date.now() + 25000;
+          while (Date.now() < deadline) {
+            const response = await fetchWithAuth(`/tasks/${requestId}.json`, { cache: 'no-store' }, false);
+            if (response.ok) {
+              const task = await response.json();
+              if (task.requestId === requestId && task.mode === mode) {
+                const cacheIsNewer = view.cache?.checkedAtEpoch > task.checkedAtEpoch;
+                if (task.state === 'failed') {
+                  if (!cacheIsNewer) view.progress = task;
+                  throw new Error(task.message || '延时检测失败，请重试。');
+                }
+                if (task.state === 'success') {
+                  if (!cacheIsNewer) {
+                    ++view.cacheRead;
+                    view.cache = view.progress = task;
+                  } else {
+                    view.progress = null;
+                  }
+                  return;
+                }
+                if (task.state === 'running' && !cacheIsNewer) {
+                  view.progress = task;
+                  if (mode === latencyMode) renderLatency();
+                }
+              }
+            }
+            await sleep(400);
           }
           throw new Error('等待延时检测结果超时，请重试。');
         } catch (err) {
-          await fetchLatency(refreshMode);
-          if (refreshMode === latencyMode) {
-            renderLatencyItems([], false, refreshMode);
-            showFeedback(latencyFeedback, err.message || '延时检测失败，请重试。', true);
-          }
+          view.error = err.message || '延时检测失败，请重试。';
         } finally {
-          latencyRefreshing = false;
-          refreshLatencyBtn.disabled = false;
-          latencyRefreshLabel.textContent = '重新检测';
-          if (refreshMode !== latencyMode) triggerLatencyRefresh();
+          view.pending = false;
+          if (mode === latencyMode) renderLatency();
         }
       };
 
@@ -1542,10 +1575,9 @@
         secret = (await connection.json()).secret || '';
         fillConnectionInfo();
         applyLatencyModeUI();
-        renderLatencyItems();
+        renderLatency();
         access.showApp();
-        triggerLatencyRefresh();
-        setInterval(triggerLatencyRefresh, 30000);
+        fetchLatencyCache(latencyMode);
         const data = await bootstrapSubscriptionsUI();
         if (data && data.loaded) {
           lastSubscriptionsSnapshot = {

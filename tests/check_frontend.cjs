@@ -47,3 +47,115 @@ for (const address of ['http://localhost:9090', 'http://example.com:18080', 'htt
   }
 }
 console.log('PASS: dashboard links follow public HTTP/HTTPS origin and port; homepage hides API credentials');
+
+async function checkLatency() {
+  const select = (from, to) => html.slice(html.indexOf(from), html.indexOf(to, html.indexOf(from)));
+  const elements = new Map();
+  const document = {getElementById(id) {
+    if (!elements.has(id)) elements.set(id, {
+      dataset: {}, setAttribute() {}, addEventListener(type, callback) { this[type] = callback; }
+    });
+    return elements.get(id);
+  }};
+  const bootstrap = select('const bootstrapPortal =', 'const data = await bootstrapSubscriptionsUI()');
+  assert.match(bootstrap, /fetchLatencyCache\(latencyMode\)/);
+  assert.doesNotMatch(bootstrap, /triggerLatencyRefresh|setInterval/);
+
+  const value = () => elements.get('latency-grid').innerHTML;
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const queued = [];
+  const puts = [];
+  const time = '2026-01-01 12:00:00';
+  const cached = {
+    mode: 'browser', checkedAtEpoch: 1, checkedAtShanghai: time,
+    sites: [{key: 'github', reachable: true, latencyMs: 182}]
+  };
+  const sites = [
+    {key: 'youtube', status: 'ok', reachable: true, latencyMs: 261},
+    {key: 'github', status: 'http-error', reachable: false, httpCode: '403', latencyMs: 3},
+    {key: 'tmdb', status: 'dns-error', reachable: false},
+    {key: 'baidu', status: 'timeout', reachable: false}
+  ].map((site) => ({...site, checkedAtShanghai: time}));
+  const ok = (data) => ({ok: true, json: async () => data});
+  let taskId;
+  let reads = 0;
+  let polls = 0;
+  let returnOldCache;
+  const fetchWithAuth = async (path, options) => {
+    if (options.method === 'PUT') {
+      puts.push(path);
+      taskId = path.split('/').pop();
+      return ok({});
+    }
+    if (path === '/latency-router.json') {
+      return ok({mode: 'router', checkedAtEpoch: 2, sites: [
+        {key: 'github', status: 'connection-error', reachable: false, checkedAtShanghai: time}
+      ]});
+    }
+    if (path === '/latency-browser.json') {
+      reads += 1;
+      if (reads === 1) return ok(cached);
+      return new Promise((resolve) => { returnOldCache = () => resolve(ok(cached)); });
+    }
+    assert.equal(path, `/tasks/${taskId}.json`);
+    polls += 1;
+    if (polls === 1) return ok({mode: 'browser', requestId: 'old', state: 'success', sites: []});
+    return ok({
+      mode: 'browser', requestId: taskId, checkedAtEpoch: polls + 1,
+      state: polls === 2 ? 'running' : 'success', sites: polls === 2 ? sites.slice(0, 1) : sites
+    });
+  };
+  const script = [
+    select('const latencyModeBtn =', "const app = document.getElementById('app')"),
+    select('const fetchLatencyCache =', 'const waitForTask ='),
+    select("latencyModeBtn.addEventListener('click',", 'const subsModal ='),
+    'renderLatency(); fetchLatencyCache(latencyMode);'
+  ].join('\n');
+  await vm.runInNewContext(script, {
+    document, fetchWithAuth, localStorage: {getItem: () => 'browser', setItem() {}},
+    escapeHtml: String, sleep: () => new Promise((resolve) => queued.push(resolve))
+  });
+  assert.match(value(), /182 ms/);
+  assert.match(value(), /旧版缓存 · 2026-01-01 12:00:00/);
+  assert.deepEqual(puts, []);
+
+  const refresh = elements.get('refresh-latency');
+  const toggle = elements.get('toggle-latency-mode');
+  const pending = refresh.click();
+  await refresh.click();
+  await flush();
+  assert.equal(puts.length, 1);
+  assert.equal(refresh.disabled, true);
+  assert.match(value(), /182 ms/);
+  queued.shift()();
+  await flush();
+  assert.equal(refresh.disabled, true);
+  assert.match(value(), /261 ms/);
+  assert.match(value(), /182 ms/);
+
+  toggle.click();
+  await flush();
+  assert.equal(refresh.disabled, false);
+  assert.match(value(), /连接失败/);
+  assert.doesNotMatch(value(), /261 ms/);
+  toggle.click();
+  await flush();
+  assert.equal(refresh.disabled, true);
+  queued.shift()();
+  await pending;
+  returnOldCache();
+  await flush();
+  assert.equal(refresh.disabled, false);
+  assert.match(value(), /261 ms/);
+  assert.match(value(), /HTTP 403 · 3 ms/);
+  assert.match(value(), /DNS 解析失败/);
+  assert.match(value(), /超时/);
+  assert.doesNotMatch(value(), /182 ms/);
+  assert.equal(puts.length, 1);
+  console.log('PASS: latency cache, partial results, per-mode controls and stale response protection');
+}
+
+checkLatency().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

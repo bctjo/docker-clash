@@ -931,116 +931,7 @@ update_subscription_info_from_header() {
     fi
 }
 
-write_latency_error() {
-    local mode="$1"
-    local message="$2"
-    local now_epoch
-    local now
-    local tmp_file
-    local tmp_public
-    local target_file
-    local target_public
-
-    now_epoch=$(date +%s)
-    now=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')
-    if [[ "$mode" == "router" ]]; then
-        target_file="$PORTAL_LATENCY_ROUTER_FILE"
-        target_public="$PORTAL_LATENCY_ROUTER_PUBLIC"
-    else
-        target_file="$PORTAL_LATENCY_BROWSER_FILE"
-        target_public="$PORTAL_LATENCY_BROWSER_PUBLIC"
-    fi
-    tmp_file="${target_file}.tmp"
-    tmp_public="${target_public}.tmp"
-
-    cat > "$tmp_file" <<EOF
-{"mode":"$mode","checkedAtShanghai":"$now","checkedAtEpoch":$now_epoch,"error":"$(escape_json "$message")","sites":[]}
-EOF
-    mv "$tmp_file" "$target_file"
-    cp "$target_file" "$tmp_public"
-    mv "$tmp_public" "$target_public"
-    ensure_public_file_readable "$target_public"
-}
-
-write_latency_default() {
-    local mode="$1"
-    local now_epoch
-    local now
-    local tmp_file
-    local tmp_public
-    local target_file
-    local target_public
-
-    now_epoch=$(date +%s)
-    now=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')
-    if [[ "$mode" == "router" ]]; then
-        target_file="$PORTAL_LATENCY_ROUTER_FILE"
-        target_public="$PORTAL_LATENCY_ROUTER_PUBLIC"
-    else
-        target_file="$PORTAL_LATENCY_BROWSER_FILE"
-        target_public="$PORTAL_LATENCY_BROWSER_PUBLIC"
-    fi
-
-    tmp_file="${target_file}.tmp"
-    tmp_public="${target_public}.tmp"
-    cat > "$tmp_file" <<EOF
-{"mode":"$mode","checkedAtShanghai":"$now","checkedAtEpoch":$now_epoch,"error":"","sites":[{"key":"youtube","name":"YouTube","url":"https://www.youtube.com/generate_204","reachable":null,"httpCode":"-","latencyMs":-1,"error":""},{"key":"github","name":"GitHub","url":"https://github.com/","reachable":null,"httpCode":"-","latencyMs":-1,"error":""},{"key":"tmdb","name":"TMDB","url":"https://www.themoviedb.org/","reachable":null,"httpCode":"-","latencyMs":-1,"error":""},{"key":"baidu","name":"百度","url":"https://www.baidu.com/","reachable":null,"httpCode":"-","latencyMs":-1,"error":""}]}
-EOF
-    mv "$tmp_file" "$target_file"
-    cp "$target_file" "$tmp_public"
-    mv "$tmp_public" "$target_public"
-    ensure_public_file_readable "$target_public"
-}
-
-refresh_latency_cache() (
-    local mode="$1"
-    local force="${2:-false}"
-    local lock_fd
-    exec {lock_fd}>"/tmp/portal-latency-$mode.lock"
-    flock "$lock_fd"
-    local tmp_file
-    local tmp_public
-    local target_file
-    local target_public
-    local probe_script
-
-    if [[ "$mode" == "router" ]]; then
-        target_file="$PORTAL_LATENCY_ROUTER_FILE"
-        target_public="$PORTAL_LATENCY_ROUTER_PUBLIC"
-        probe_script="$LATENCY_ROUTER_PROBE_SCRIPT"
-    else
-        target_file="$PORTAL_LATENCY_BROWSER_FILE"
-        target_public="$PORTAL_LATENCY_BROWSER_PUBLIC"
-        probe_script="$LATENCY_BROWSER_PROBE_SCRIPT"
-    fi
-
-    if [[ ! -x "$probe_script" ]]; then
-        write_latency_error "$mode" "latency probe script not found: $probe_script"
-        return 1
-    fi
-
-    tmp_file="${target_file}.tmp"
-    tmp_public="${target_public}.tmp"
-    if CLASH_MIXED_PORT="$CLASH_MIXED_PORT" timeout 100 "$probe_script" > "$tmp_file"; then
-        jq --arg requestId "$force" '. + {requestId:$requestId}' "$tmp_file" > "$tmp_file.result"
-        mv "$tmp_file.result" "$tmp_file"
-        mv "$tmp_file" "$target_file"
-        cp "$target_file" "$tmp_public"
-        mv "$tmp_public" "$target_public"
-        ensure_public_file_readable "$target_public"
-        if [[ "$force" =~ ^[A-Za-z0-9-]{1,80}$ ]]; then
-            cp "$target_file" "$PORTAL_TASK_DIR/$force.json.tmp"
-            mv "$PORTAL_TASK_DIR/$force.json.tmp" "$PORTAL_TASK_DIR/$force.json"
-            ensure_public_file_readable "$PORTAL_TASK_DIR/$force.json"
-        fi
-        return 0
-    fi
-
-    rm -f "$tmp_file"
-    write_latency_error "$mode" "latency probe failed"
-    write_task_status "$force" failed "延迟检测失败或超时"
-    return 1
-)
+source /opt/scripts/latency_tasks.sh
 
 # ========= 函数：处理 Portal 触发更新 =========
 watch_portal_update() {
@@ -1049,6 +940,7 @@ watch_portal_update() {
         for request in "$PORTAL_REQUEST_DIR"/*/*; do
             [[ -f "$request" ]] || continue
             kind=$(basename "$(dirname "$request")")
+            case "$kind" in latency-browser|latency-router) continue ;; esac
             request_id=$(basename "$request")
             [[ "$request_id" =~ ^[A-Za-z0-9-]{1,80}$ ]] || { rm -f "$request"; continue; }
             claimed="$TMP_DIR/request-$request_id"
@@ -1082,10 +974,6 @@ watch_portal_update() {
                     fi
                     unset password_result
                     ;;
-                latency-browser|latency-router)
-                    local mode="${kind#latency-}"
-                    (refresh_latency_cache "$mode" "$request_id" || true) &
-                    ;;
             esac
             unset request_body
         done
@@ -1100,14 +988,6 @@ watch_portal_update() {
                 update_scope="active"
             fi
             update_resources "update" "$update_scope" "$(printf '%s' "$update_req_raw" | jq -r ' .requestId // empty' 2>/dev/null || true)" || log "Manual update failed; worker continues."
-        fi
-        if [[ -f "$PORTAL_LATENCY_BROWSER_TRIGGER" ]]; then
-            rm -f "$PORTAL_LATENCY_BROWSER_TRIGGER"
-            refresh_latency_cache "browser" "true" || true
-        fi
-        if [[ -f "$PORTAL_LATENCY_ROUTER_TRIGGER" ]]; then
-            rm -f "$PORTAL_LATENCY_ROUTER_TRIGGER"
-            refresh_latency_cache "router" "true" || true
         fi
         if [[ -f "$PORTAL_SUB_VALIDATE_TRIGGER" ]]; then
             local req_raw
@@ -1329,18 +1209,7 @@ start_portal() {
     else
         write_subscription_info_unknown "waiting for subscription update"
     fi
-    if [[ -f "$PORTAL_LATENCY_BROWSER_FILE" ]]; then
-        cp "$PORTAL_LATENCY_BROWSER_FILE" "$PORTAL_LATENCY_BROWSER_PUBLIC"
-        ensure_public_file_readable "$PORTAL_LATENCY_BROWSER_PUBLIC"
-    else
-        write_latency_default "browser"
-    fi
-    if [[ -f "$PORTAL_LATENCY_ROUTER_FILE" ]]; then
-        cp "$PORTAL_LATENCY_ROUTER_FILE" "$PORTAL_LATENCY_ROUTER_PUBLIC"
-        ensure_public_file_readable "$PORTAL_LATENCY_ROUTER_PUBLIC"
-    else
-        write_latency_default "router"
-    fi
+    init_latency_cache
     if [[ -f "$PORTAL_CONF" ]]; then
         sed -i -e "s/__PORTAL_PORT__/$PORTAL_PORT/g" -e "s/__DASH_PORT__/$DASH_PORT/g" "$PORTAL_CONF"
     fi
@@ -1782,6 +1651,7 @@ run_portal_workers_when_ready() {
     done
     watch_portal_update &
     echo "$!" > /tmp/portal-worker.pid
+    watch_portal_latency &
     update_geodata_resources &
     auto_update_loop
 }

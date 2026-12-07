@@ -704,6 +704,7 @@ button, input { font-family: inherit; }
 .latency-value { color: var(--muted); font-size: 0.8rem; overflow-wrap: anywhere; }
 .latency-value[data-status="success"] { color: var(--success-text); font-family: var(--font-mono); }
 .latency-value[data-status="error"] { color: var(--error-text); }
+.latency-time { flex-basis: 100%; color: var(--muted); font-size: 0.72rem; overflow-wrap: anywhere; }
 
 .portal-nav button:focus-visible,
 .portal-panel:focus-visible,

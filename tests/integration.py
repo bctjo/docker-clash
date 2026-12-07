@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory(prefix='clash-integration-') as directory:
             if code != 200:
                 return None
             value = json.loads(body)
-            return value if 'ok' in value or 'sites' in value or value.get('state') in ('success', 'failed') else None
+            return value if 'ok' in value or value.get('state') in ('success', 'failed') else None
 
         def mode(value):
             docker('exec', container, 'python3', '-c', "from pathlib import Path; Path('/tmp/subscription-mode').write_text(" + repr(value) + ")")
