@@ -9,6 +9,9 @@ BROKEN = b'proxies: [{name: Test, type: does-not-exist}]\nrules: ["MATCH,Test"]\
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == '/ua-required.yaml' and self.headers.get('User-Agent') != 'mihomo':
+            self.send_error(403, 'Unexpected subscription User-Agent')
+            return
         mode = Path('/tmp/subscription-mode').read_text().strip() if Path('/tmp/subscription-mode').exists() else 'valid'
         if self.path == '/broken':
             mode = 'broken'

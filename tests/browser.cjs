@@ -57,8 +57,10 @@ const { chromium } = require('playwright');
         await page.locator('#setup-source-file').check();
         await page.locator('#setup-file').setInputFiles(yamlPath);
         assert.equal(await page.locator('#setup-url').isVisible(), false);
+        assert.equal(await page.locator('#setup-subscription-ua').isVisible(), false);
       } else if (subscription) {
         await page.locator('#setup-url').fill(subscription);
+        await page.locator('#setup-subscription-ua').selectOption('mihomo');
       }
       await page.locator('#setup-submit').click();
       await page.locator('#setup-feedback').filter({ hasText: '不一致' }).waitFor();
@@ -99,9 +101,20 @@ const { chromium } = require('playwright');
     await page.locator('#admin-confirm').click();
     await page.locator('#info').filter({ hasText: 'HTTP' }).waitFor();
     assert.equal(await page.locator('#login-form').isVisible(), false);
-    if (!needsSetup) {
+    if (subscription) {
+      await page.locator('#open-settings').click();
+      await page.locator('#subscription-ua').waitFor();
+      assert.equal(await page.locator('#subscription-ua').inputValue(), 'mihomo');
+      await page.locator('#close-settings').click();
+    } else if (!needsSetup) {
       await page.locator('#open-settings').click();
       await page.locator('#settings-modal.open').waitFor();
+      const ua = page.locator('#subscription-ua');
+      await ua.waitFor();
+      const original = await ua.inputValue();
+      assert.equal(await page.locator('#subscription-ua-custom, #subscription-ua option[value="custom"]').count(), 0);
+      await ua.selectOption('ClashMeta');
+      await ua.selectOption(original);
       assert.equal(await page.locator('#builtin-enabled').isChecked(), false);
       await page.locator('#save-settings').click();
       await page.locator('#settings-modal.open').waitFor({ state: 'hidden', timeout: 30000 });

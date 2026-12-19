@@ -20,15 +20,17 @@ RUNNER = r'''
 source "$TEST_ROOT/functions.sh"
 
 curl() {
-    local headers output
+    local headers output user_agent
     if [[ "$1" == -fsSL ]]; then
         while [[ "$1" != -- ]]; do
             case "$1" in
+                -A) user_agent="$2" ;;
                 -D) headers="$2" ;;
                 -o) output="$2" ;;
             esac
             shift
         done
+        printf '%s\n' "$user_agent" >> "$TEST_ROOT/user-agents"
         printf '%s\n' "$2" >> "$TEST_ROOT/downloads"
         printf 'subscription-userinfo: upload=1; download=2; total=1000; expire=0\n' > "$headers"
         if [[ "$2" == */other ]]; then
@@ -83,8 +85,9 @@ sleep() {
 
 case "$TEST_ENTRY" in
     initial) update_resources initial active ;;
-    manual) watch_portal_update ;;
-    scheduled|switch) auto_update_loop ;;
+    metadata) write_portal_config; write_setup_status pending true true ;;
+    manual|validate) watch_portal_update ;;
+    scheduled|switch|settings) auto_update_loop ;;
 esac
 '''
 
@@ -135,12 +138,13 @@ class SubscriptionUpdateTest(unittest.TestCase):
     def subscription(name):
         return f'proxies: [{{name: {name}, type: http, server: 127.0.0.1, port: 10000}}]\nrules: ["MATCH,DIRECT"]\n'
 
-    def run_worker(self, entry, outcome=''):
+    def run_worker(self, entry, outcome='', env_ua=''):
         if entry == 'manual':
             self.write('portal/requests/updates/manual-update', '{"scope":"active"}')
         process = subprocess.run([BASH, self.root / 'runner.sh'], capture_output=True, text=True, timeout=30, env={
             **os.environ, 'TEST_ROOT': str(self.root), 'TEST_ENTRY': entry, 'TEST_OUTCOME': outcome,
-            'GEODATA_AUTO_UPDATE': 'false', 'PATH': f'{self.root / "bin"}{os.pathsep}{os.environ["PATH"]}',
+            'SUBSCR_UA': env_ua, 'GEODATA_AUTO_UPDATE': 'false',
+            'PATH': f'{self.root / "bin"}{os.pathsep}{os.environ["PATH"]}',
         })
         self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
         return process.stdout
@@ -188,6 +192,60 @@ class SubscriptionUpdateTest(unittest.TestCase):
             if outcome == 'concurrent-settings':
                 self.assertEqual(json.loads((self.portal / 'settings.json').read_text()), latest)
                 self.assertEqual(applied['proxyUsername'], 'candidate-user')
+
+    def test_subscription_ua_for_validation_manual_and_scheduled_downloads(self):
+        preset = 'clash-verge/v2.4.4'
+        self.write('portal/settings.json', json.dumps({**self.settings, 'subscriptionUserAgent': preset}))
+        self.run_worker('settings')
+        self.assertEqual(json.loads((self.config / 'settings.json').read_text())['subscriptionUserAgent'], preset)
+        (self.portal / 'requests/validations').mkdir()
+        self.write('portal/requests/validations/check', json.dumps({'url': ACTIVE}))
+        self.run_worker('validate')
+        self.assertTrue(json.loads((self.portal / 'tasks/check.json').read_text())['ok'])
+        self.run_worker('manual')
+        self.run_worker('scheduled')
+        self.assertEqual((self.root / 'user-agents').read_text().splitlines(), ['ClashMeta'] + [preset] * 4)
+
+    def test_environment_ua_locks_only_ua_and_preserves_saved_preset(self):
+        env = 'Client/2.0 (test | "mobile")'
+        preset = {**self.settings, 'subscriptionUserAgent': 'mihomo'}
+        self.write('portal/settings.json', json.dumps(preset))
+        self.run_worker('settings')
+        self.run_worker('metadata', env_ua=env)
+        for path in ('connection.json', 'setup/status.json'):
+            self.assertEqual(json.loads((self.portal / path).read_text())['environmentUA'], env)
+        self.assertNotIn('Client/2.0', (self.portal / 'config.js').read_text())
+        changed = {**preset, 'requestId': 'locked', 'subscriptionUserAgent': 'Clash.Meta'}
+        self.write('portal/settings.json', json.dumps(changed))
+        self.run_worker('settings', env_ua=env)
+        result = json.loads((self.portal / 'tasks/locked.json').read_text())
+        self.assertEqual(result['state'], 'failed')
+        self.assertIn('SUBSCR_UA', result['message'])
+        self.assertEqual(json.loads((self.portal / 'settings.json').read_text()), preset)
+        self.run_worker('scheduled', env_ua=env)
+        changed = {**preset, 'requestId': 'other', 'autoEnabled': False}
+        self.write('portal/settings.json', json.dumps(changed))
+        self.run_worker('settings', env_ua=env)
+        self.assertEqual(json.loads((self.portal / 'tasks/other.json').read_text())['state'], 'success')
+        self.assertEqual(json.loads((self.config / 'settings.json').read_text()), changed)
+        self.assertNotIn('Client/2.0', (self.config / '.env').read_text())
+        self.run_worker('manual', env_ua=env)
+        self.run_worker('manual', env_ua='ClashMeta')
+        self.run_worker('manual')
+        self.assertEqual((self.root / 'user-agents').read_text().splitlines(),
+                         ['ClashMeta', env, env, env, 'ClashMeta', 'mihomo'])
+
+    def test_invalid_ua_cannot_reach_curl_before_settings_validation(self):
+        settings = {**self.settings, 'subscriptionUserAgent': 'Client\r\nInjected: value', 'requestId': 'bad-ua'}
+        self.write('portal/settings.json', json.dumps(settings))
+        self.run_worker('manual')
+        self.assertEqual((self.root / 'downloads').read_text(), '')
+        self.run_worker('settings')
+        for task in ('manual-update', 'bad-ua'):
+            result = json.loads((self.portal / f'tasks/{task}.json').read_text())
+            self.assertEqual(result['state'], 'failed')
+            self.assertIn('UA', result['message'])
+        self.assertEqual(json.loads((self.portal / 'settings.json').read_text()), self.settings)
 
     def test_manual_invalid_candidate(self):
         self.check_update('manual', 'invalid')

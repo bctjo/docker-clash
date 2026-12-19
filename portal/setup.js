@@ -3,6 +3,18 @@ const previousSessionKey = 'portalAdminKey';
 const byId = (id) => document.getElementById(id);
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+export function renderSubscriptionUA(select, savedUA, environmentUA) {
+  const locked = Boolean(environmentUA);
+  const options = locked ? [environmentUA] : window.__PORTAL_CONFIG__.subscriptionUAs;
+  select.replaceChildren(...options.map(ua => new Option(ua, ua)));
+  select.value = options.includes(savedUA) ? savedUA : options[0];
+  select.disabled = locked;
+  const hint = byId(`${select.id}-hint`);
+  hint.textContent = locked
+    ? '已由环境变量 SUBSCR_UA 指定。如需修改，请调整环境变量并重建容器。'
+    : '所有订阅链接共用此 UA。自定义值请通过环境变量 SUBSCR_UA 设置。';
+}
+
 export function basicAuth(username, password) {
   const encoded = new TextEncoder().encode(`${username}:${password}`);
   return { Authorization: `Basic ${btoa(String.fromCharCode(...encoded))}` };
@@ -35,6 +47,8 @@ export function createAccess() {
   const existing = byId('setup-existing');
   const subscription = byId('setup-subscription');
   const setupUrl = byId('setup-url');
+  const setupUA = byId('setup-subscription-ua');
+  const setupUAFields = byId('setup-ua-fields');
   const setupFile = byId('setup-file');
   const setupFileMode = byId('setup-source-file');
   const submitSetup = byId('setup-submit');
@@ -46,6 +60,7 @@ export function createAccess() {
   let resolveLogin;
 
   function updateSourceFields() {
+    setupUAFields.hidden = setupUAFields.disabled = setupFileMode.checked;
     for (const [input, visible] of [[setupUrl, !setupFileMode.checked], [setupFile, setupFileMode.checked]]) {
       input.closest('label').hidden = !visible;
       input.disabled = !visible;
@@ -123,7 +138,10 @@ export function createAccess() {
       group.hidden = !visible;
       group.disabled = !visible;
     }
-    if (next.needsSubscription && !status?.needsSubscription) byId('setup-builtin').checked = next.builtinEnabled === true;
+    if (next.needsSubscription && (!status?.needsSubscription || next.environmentUA !== status.environmentUA)) {
+      byId('setup-builtin').checked = next.builtinEnabled === true;
+      renderSubscriptionUA(setupUA, next.subscriptionUserAgent, next.environmentUA);
+    }
     for (const [name, complete] of [['account', !next.needsAccount], ['subscription', !next.needsSubscription]]) {
       byId(`setup-step-${name}`).dataset.complete = String(complete);
       byId(`setup-step-${name}-state`).textContent = complete ? '已配置' : '待配置';
@@ -139,7 +157,8 @@ export function createAccess() {
           const next = await response.json();
           if (!busy && next.state === 'ready') return;
           if (!busy && (next.state !== status?.state || next.needsAccount !== status?.needsAccount
-              || next.needsSubscription !== status?.needsSubscription || next.message !== status?.message)) {
+              || next.needsSubscription !== status?.needsSubscription || next.environmentUA !== status?.environmentUA
+              || next.message !== status?.message)) {
             renderSetup(next);
             status = next;
           }
@@ -191,10 +210,13 @@ export function createAccess() {
       Object.assign(payload, { username, password, confirmation });
     }
     if (status.needsSubscription) {
-      if (!setupFileMode.checked) payload.url = setupUrl.value.trim();
-      if (!setupFileMode.checked && !/^https?:\/\//.test(payload.url)) {
-        feedback(setupResult, '请输入以 http:// 或 https:// 开头的订阅链接。', true);
-        return;
+      if (!setupFileMode.checked) {
+        payload.url = setupUrl.value.trim();
+        if (!status.environmentUA) payload.subscriptionUserAgent = setupUA.value;
+        if (!/^https?:\/\//.test(payload.url)) {
+          feedback(setupResult, '请输入以 http:// 或 https:// 开头的订阅链接。', true);
+          return;
+        }
       }
       payload.builtinEnabled = byId('setup-builtin').checked;
     }

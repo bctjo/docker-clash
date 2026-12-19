@@ -94,10 +94,11 @@ with tempfile.TemporaryDirectory(prefix='clash-integration-') as directory:
         public_config = request('/config.js', auth=False)[1].decode()
         assert 'secret' not in public_config.lower()
         docker('exec', '-d', container, 'python3', '/opt/tests/fixture_server.py')
-        url = 'http://127.0.0.1:18888/subscription.yaml'
+        url = 'http://127.0.0.1:18888/ua-required.yaml'
+        preset_ua = 'mihomo'
         initial_id = str(uuid.uuid4())
         assert request(f'/setup/requests/{initial_id}', 'PUT', {'url': url}, auth=False)[0] == 403
-        assert request(f'/setup/requests/{initial_id}', 'PUT', {'url': url})[0] in (201, 204)
+        assert request(f'/setup/requests/{initial_id}', 'PUT', {'url': url, 'subscriptionUserAgent': preset_ua})[0] in (201, 204)
 
         def initial_result():
             code, body = request(f'/setup/results/{initial_id}.json')
@@ -111,6 +112,7 @@ with tempfile.TemporaryDirectory(prefix='clash-integration-') as directory:
         assert len(secret) >= 32
         assert secret != legacy_secret
         assert read('/settings.json')['builtinEnabled'] is False
+        assert read('/settings.json')['subscriptionUserAgent'] == preset_ua
         assert (data / 'portal.json').stat().st_mode & 0o777 == 0o600
         assert (data / 'Country.mmdb').stat().st_size > 0
         print('PASS: authentication, secret isolation, default settings, offline geodata')
@@ -324,6 +326,7 @@ update_resources switch switch proxy-rollback
         eventually(lambda: subprocess.run(['docker', 'exec', container, 'curl', '-fsS', '-o', '/dev/null',
                    'http://127.0.0.1:18888/subscription.yaml'], capture_output=True).returncode == 0)
         assert read('/settings.json')['proxyUsername'] == 'test-user'
+        assert read('/settings.json')['subscriptionUserAgent'] == preset_ua
         assert proxy_probe('mixed').stdout == '407'
         assert proxy_probe('mixed', 'test-user:proxy-pass:123').stdout == '200'
         save_proxy_auth('', '')

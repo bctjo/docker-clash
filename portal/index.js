@@ -1,4 +1,4 @@
-      import { basicAuth, createAccess, readYamlUpload } from "./setup.js";
+      import { basicAuth, createAccess, readYamlUpload, renderSubscriptionUA } from "./setup.js";
 
       const access = createAccess();
       const config = window.__PORTAL_CONFIG__ || {};
@@ -248,7 +248,7 @@
             dismiss();
           }
           if (event.key !== 'Tab') return;
-          const controls = [...modal.querySelectorAll('button:not(:disabled), input:not(:disabled), a[href]')]
+          const controls = [...modal.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), a[href]')]
             .filter((control) => control.getClientRects().length);
           const edge = event.shiftKey ? controls.at(-1) : controls[0];
           const boundary = event.shiftKey ? controls[0] : controls.at(-1);
@@ -1084,6 +1084,8 @@
       const autoEnabledInput = document.getElementById('auto-enabled');
       const builtinEnabledInput = document.getElementById('builtin-enabled');
       const autoMinutesInput = document.getElementById('auto-minutes');
+      const subscriptionUA = document.getElementById('subscription-ua');
+      let savedSubscriptionUA = '';
       const passwordForm = document.getElementById('password-form');
       const currentPasswordInput = document.getElementById('current-password');
       const newPasswordInput = document.getElementById('new-password');
@@ -1171,6 +1173,7 @@
           requestId: `${Date.now()}-${Math.random().toString(16).slice(2, 10)}`,
           autoEnabled: Boolean(autoEnabledInput.checked),
           intervalMinutes: Number(autoMinutesInput.value || 0),
+          subscriptionUserAgent: subscriptionUA.disabled ? savedSubscriptionUA : subscriptionUA.value,
           builtinEnabled: Boolean(builtinEnabledInput.checked),
           proxyUsername: proxyUsernameInput.value,
           proxyPassword: proxyPasswordInput.value
@@ -1218,14 +1221,19 @@
         showFeedback(passwordResult);
         showFeedback(settingsLoad, '正在读取设置…');
         try {
-          const res = await fetchWithAuth(`/settings.json?t=${Date.now()}`, { cache: 'no-store' });
-          if (!res.ok) throw new Error('settings');
-          const data = await res.json();
+          const [res, connection] = await Promise.all([
+            fetchWithAuth(`/settings.json?t=${Date.now()}`, { cache: 'no-store' }),
+            fetchWithAuth('/connection.json', { cache: 'no-store' })
+          ]);
+          if (!res.ok || !connection.ok) throw new Error('settings');
+          const [data, { environmentUA }] = await Promise.all([res.json(), connection.json()]);
           if (activeDialog !== dialog) return;
           autoEnabledInput.checked = data.autoEnabled !== false;
           builtinEnabledInput.checked = data.builtinEnabled === true;
           autoMinutesInput.value = typeof data.intervalMinutes === 'number' ? data.intervalMinutes : updateIntervalSec / 60;
           autoMinutesInput.disabled = !autoEnabledInput.checked;
+          savedSubscriptionUA = data.subscriptionUserAgent || '';
+          renderSubscriptionUA(subscriptionUA, savedSubscriptionUA, environmentUA);
           proxyUsernameInput.value = typeof data.proxyUsername === 'string' ? data.proxyUsername : '';
           proxyPasswordInput.value = typeof data.proxyPassword === 'string' ? data.proxyPassword : '';
           showFeedback(settingsLoad);

@@ -23,6 +23,7 @@ services:
       CLASH_SECRET: "${CLASH_SECRET:-}"             # 留空自动管理；设置新值并重建容器可轮换 API 密钥
       DASH_BIND_ADDRESS: "${DASH_BIND_ADDRESS:-127.0.0.1}" # 核心 API 默认仅容器内访问
       SUBSCR_URLS: "${SUBSCR_URLS:-}"                  # 可选，首次启动的订阅列表
+      SUBSCR_UA: "${SUBSCR_UA:-}"                      # 留空可在 Portal 选择 UA，非空时锁定
       GEODATA_AUTO_UPDATE: "true"   # Geodata 自动更新（首启下载失败/超时会自动熔断本次运行）
       # PORTAL_PORT: "9090"        # Portal 端口（默认 9090）
       # DASH_PORT: "9097"          # Clash external-controller 端口（默认 9097）

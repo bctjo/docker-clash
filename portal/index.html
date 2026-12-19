@@ -60,6 +60,11 @@
               <label class="access-field">订阅链接
                 <input id="setup-url" type="url" placeholder="https://…" required maxlength="4096" autocomplete="off" spellcheck="false" />
               </label>
+              <fieldset id="setup-ua-fields" class="access-fieldset access-field">
+                <label for="setup-subscription-ua">订阅 UA（User-Agent）</label>
+                <select id="setup-subscription-ua" aria-describedby="setup-subscription-ua-hint"></select>
+                <span id="setup-subscription-ua-hint" class="access-file-help"></span>
+              </fieldset>
               <label class="access-field" hidden>本地 YAML 文件
                 <input id="setup-file" type="file" accept=".yaml,.yml" disabled />
                 <span class="access-file-help">支持 .yaml 和 .yml，最大 16 MiB。</span>
@@ -224,6 +229,11 @@
                     <input id="auto-minutes" type="number" min="1" max="10080" step="0.5" />
                   </label>
                   <label class="access-option settings-option">使用内置规则<input type="checkbox" id="builtin-enabled" /></label>
+                </div>
+                <div class="access-field">
+                  <label for="subscription-ua">订阅 UA（User-Agent）</label>
+                  <select id="subscription-ua" aria-describedby="subscription-ua-hint"></select>
+                  <span id="subscription-ua-hint" class="portal-caption"></span>
                 </div>
               </section>
               <section class="modal-group" aria-labelledby="proxy-auth-title">

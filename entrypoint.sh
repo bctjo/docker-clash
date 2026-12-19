@@ -10,7 +10,7 @@ CLASH_SOCKS_PORT=${CLASH_SOCKS_PORT:-7891}
 CLASH_TPROXY_PORT=${CLASH_TPROXY_PORT:-7892}
 CLASH_MIXED_PORT=${CLASH_MIXED_PORT:-7893}
 CLASH_SECRET=${CLASH_SECRET:-}
-SUBSCR_UA=${SUBSCR_UA:-ClashMeta}
+SUBSCR_UA=${SUBSCR_UA:-}
 SUBSCR_CONNECT_TIMEOUT=${SUBSCR_CONNECT_TIMEOUT:-15}
 SUBSCR_VALIDATE_MAX_TIME=${SUBSCR_VALIDATE_MAX_TIME:-120}
 SUBSCR_DOWNLOAD_MAX_TIME=${SUBSCR_DOWNLOAD_MAX_TIME:-120}
@@ -105,6 +105,10 @@ validate_environment() {
         log "ERROR: CLASH_SECRET cannot contain line breaks."
         return 1
     fi
+    if [[ "$SUBSCR_UA" == *[[:cntrl:]]* ]]; then
+        log "ERROR: SUBSCR_UA cannot contain control characters."
+        return 1
+    fi
 }
 
 log() {
@@ -118,19 +122,22 @@ ensure_public_file_readable() {
     chown www-data:www-data "$file" 2>/dev/null || true
 }
 
+read_subscription_ua() {
+    python3 /opt/scripts/config_tool.py --subscription-ua "$1" --settings-file "$SETTINGS_FILE"
+}
+
 curl_subscription() {
     local url="$1"
     local header_file="$2"
     local output_file="$3"
     local max_time="$4"
 
-    local -a user_agent=()
-    [[ -z "$SUBSCR_UA" ]] || user_agent=(-A "$SUBSCR_UA")
+    local user_agent="${SUBSCR_UA:-${5:-ClashMeta}}"
     curl -fsSL --globoff --proto '=http,https' --proto-redir '=http,https' \
         --max-filesize "$SUBSCR_MAX_BYTES" --retry "$SUBSCR_RETRY" \
         --retry-delay "$SUBSCR_RETRY_DELAY" --retry-max-time "$max_time" \
         --connect-timeout "$SUBSCR_CONNECT_TIMEOUT" --max-time "$max_time" \
-        "${user_agent[@]}" -D "$header_file" -o "$output_file" -- "$url"
+        -A "$user_agent" -D "$header_file" -o "$output_file" -- "$url"
 }
 
 # ========= 函数：下载文件（带超时/重试/过期检查） =========
@@ -277,15 +284,17 @@ decode_percent_text() {
 }
 
 write_portal_config() {
-    local json
+    local json ua_options
+    ua_options=$(python3 /opt/scripts/config_tool.py --subscription-ua-options)
     json=$(jq -n --arg dashPort "$DASH_PORT" --arg portalPort "$PORTAL_PORT" \
         --arg httpPort "$CLASH_HTTP_PORT" --arg socksPort "$CLASH_SOCKS_PORT" \
         --arg tproxyPort "$CLASH_TPROXY_PORT" --arg mixedPort "$CLASH_MIXED_PORT" \
-        --arg updateIntervalSec "$UPDATE_INTERVAL" \
+        --arg updateIntervalSec "$UPDATE_INTERVAL" --argjson uaOptions "$ua_options" \
         '{dashPort:$dashPort,portalPort:$portalPort,httpPort:$httpPort,socksPort:$socksPort,
-          tproxyPort:$tproxyPort,mixedPort:$mixedPort,updateIntervalSec:$updateIntervalSec,adminAuthEnabled:true}')
+          tproxyPort:$tproxyPort,mixedPort:$mixedPort,updateIntervalSec:$updateIntervalSec,adminAuthEnabled:true,subscriptionUAs:$uaOptions}')
     printf 'window.__PORTAL_CONFIG__ = %s;\n' "$json" > "$PORTAL_CONFIG"
-    jq -n --arg secret "$CLASH_SECRET" '{secret:$secret}' > /opt/portal/connection.json
+    jq -n --arg secret "$CLASH_SECRET" --arg ua "$SUBSCR_UA" \
+        '{secret:$secret,environmentUA:$ua}' > /opt/portal/connection.json
     ensure_public_file_readable /opt/portal/connection.json
 }
 
@@ -788,8 +797,13 @@ validate_subscription_url() {
         return 1
     fi
 
+    local user_agent
+    if ! user_agent=$(read_subscription_ua "$SETTINGS_PUBLIC" 2>&1); then
+        write_subscription_validate_result false "$url" "" "$user_agent" "$request_id"
+        return 1
+    fi
     rm -f "$body_file" "$header_file"
-    if curl_subscription "$url" "$header_file" "$body_file" "$SUBSCR_VALIDATE_MAX_TIME"; then
+    if curl_subscription "$url" "$header_file" "$body_file" "$SUBSCR_VALIDATE_MAX_TIME" "$user_agent"; then
         :
     else
         curl_code=$?
@@ -1016,7 +1030,7 @@ init_settings() {
     fi
     default_minutes=$(awk "BEGIN{printf \"%.2f\", $UPDATE_INTERVAL/60}")
     cat > "$SETTINGS_FILE" <<EOF
-{"autoEnabled":true,"intervalMinutes":$default_minutes,"builtinEnabled":false,"proxyUsername":"","proxyPassword":""}
+{"autoEnabled":true,"intervalMinutes":$default_minutes,"builtinEnabled":false,"subscriptionUserAgent":"","proxyUsername":"","proxyPassword":""}
 EOF
     cp "$SETTINGS_FILE" "$SETTINGS_PUBLIC"
     chmod 600 "$SETTINGS_FILE"
@@ -1089,7 +1103,7 @@ auto_update_loop() {
                 mtime=$(sha256sum "$settings_snapshot" | cut -d' ' -f1)
                 last_settings_mtime="$mtime"
                 settings_request_id=$(jq -r '.requestId // empty' "$settings_snapshot" 2>/dev/null || true)
-                if ! settings_error=$(python3 /opt/scripts/config_tool.py --validate-settings "$settings_snapshot" 2>&1); then
+                if ! settings_error=$(python3 /opt/scripts/config_tool.py --validate-settings "$settings_snapshot" --settings-file "$SETTINGS_FILE" 2>&1); then
                     write_task_status "$settings_request_id" failed "$settings_error"
                     if [[ "$mtime" == "$(sha256sum "$SETTINGS_PUBLIC" | cut -d' ' -f1)" ]]; then
                         cp "$SETTINGS_FILE" "$SETTINGS_PUBLIC"
@@ -1406,6 +1420,11 @@ update_resources() (
     fi
     settings_snapshot="$stage/input-settings.json"
     cp "$SETTINGS_PUBLIC" "$settings_snapshot" || return 1
+    local user_agent
+    if ! user_agent=$(read_subscription_ua "$settings_snapshot" 2>&1); then
+        write_task_status "$request_id" failed "$user_agent"
+        return 1
+    fi
     IFS='|' read -r _ _ builtin <<< "$(read_settings "$settings_snapshot")"
     subs_signature="$SUBS_SOURCE_HASH"
     settings_signature=$(sha256sum "$settings_snapshot" | cut -d' ' -f1)
@@ -1429,7 +1448,7 @@ update_resources() (
     fi
     for idx in "${targets[@]}"; do
         header="$stage/$idx.headers"
-        if curl_subscription "${SUBS_URLS_ARRAY[$idx]}" "$header" "$stage/$idx.sub" "$SUBSCR_DOWNLOAD_MAX_TIME" && [[ -s "$stage/$idx.sub" ]]; then
+        if curl_subscription "${SUBS_URLS_ARRAY[$idx]}" "$header" "$stage/$idx.sub" "$SUBSCR_DOWNLOAD_MAX_TIME" "$user_agent" && [[ -s "$stage/$idx.sub" ]]; then
             if generate_config "$stage/$idx.sub" "$stage/$idx.yaml" "$builtin" "$settings_snapshot" &&
                validate_generated_config "$stage/$idx.yaml"; then
                 SUBS_UPDATED_ARRAY[$idx]=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')
@@ -1531,12 +1550,13 @@ update_resources() (
 )
 
 write_setup_status() {
-    local state="$1" account="$2" subscription="$3" message="${4:-}" builtin
-    builtin=$(jq -r '.builtinEnabled == true' "$SETTINGS_FILE")
-    jq -n --arg state "$state" --argjson account "$account" --argjson subscription "$subscription" \
-        --arg message "$message" --argjson builtin "$builtin" \
+    local state="$1" account="$2" subscription="$3" message="${4:-}"
+    jq --arg state "$state" --argjson account "$account" --argjson subscription "$subscription" \
+        --arg message "$message" --arg ua "$SUBSCR_UA" \
         --argjson timeout "$((10#$SUBSCR_DOWNLOAD_MAX_TIME + 10#$CONFIG_VALIDATE_MAX_TIME * 3 + 180))" \
-        '{state:$state,needsAccount:$account,needsSubscription:$subscription,builtinEnabled:$builtin,message:$message,timeoutSeconds:$timeout}' \
+        '{state:$state,needsAccount:$account,needsSubscription:$subscription,builtinEnabled:(.builtinEnabled == true),
+          message:$message,timeoutSeconds:$timeout}
+         + (if $subscription then {environmentUA:$ua,subscriptionUserAgent:(.subscriptionUserAgent // "")} else {} end)' "$SETTINGS_FILE" \
         > "$PORTAL_SETUP_DIR/status.json.tmp"
     mv "$PORTAL_SETUP_DIR/status.json.tmp" "$PORTAL_SETUP_DIR/status.json"
 }
@@ -1571,6 +1591,11 @@ apply_setup_request() {
     fi
     url=$(jq -r '.url' <<< "$validated")
     builtin=$(jq -r '.builtin | if type=="boolean" then tostring else empty end' <<< "$validated")
+    local user_agent=""
+    if [[ -n "$url" ]] && ! user_agent=$(python3 /opt/scripts/config_tool.py --subscription-ua "$workdir/request" 2>&1); then
+        write_setup_result "$id" failed "$user_agent"
+        return 1
+    fi
     if jq -e '.hasUpload' <<< "$validated" >/dev/null; then
         upload_source="$workdir/source"
         if ! parsed=$(python3 /opt/scripts/subscription_upload.py "$upload_source" < "$workdir/request"); then
@@ -1588,8 +1613,11 @@ apply_setup_request() {
     if [[ -n "$url" ]]; then
         if setup_subscriptions_candidate "$url" "$name"; then
             staged=true
-            if [[ "$builtin" == true || "$builtin" == false ]]; then
-                if ! jq --argjson builtin "$builtin" '.builtinEnabled = $builtin' "$SETTINGS_FILE" > "$SETTINGS_PUBLIC.tmp" ||
+            if [[ -n "$builtin" || -n "$user_agent" ]]; then
+                if ! jq --argjson builtin "${builtin:-null}" --arg ua "$user_agent" '
+                    if $builtin != null then .builtinEnabled = $builtin else . end |
+                    if $ua != "" then .subscriptionUserAgent = $ua else . end
+                ' "$SETTINGS_FILE" > "$SETTINGS_PUBLIC.tmp" ||
                    ! mv "$SETTINGS_PUBLIC.tmp" "$SETTINGS_PUBLIC"; then
                     staged=false
                 fi

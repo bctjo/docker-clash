@@ -39,6 +39,7 @@ services:
       CLASH_SECRET: "${CLASH_SECRET:-}"
       DASH_BIND_ADDRESS: "${DASH_BIND_ADDRESS:-127.0.0.1}"
       SUBSCR_URLS: "${SUBSCR_URLS:-}"
+      SUBSCR_UA: "${SUBSCR_UA:-}"
       GEODATA_AUTO_UPDATE: "true"
 
 networks:
@@ -77,6 +78,7 @@ docker compose up -d
 
 - **切换订阅：** 打开 **订阅**，导入链接或上传 YAML，选择 **设为当前** 后保存。
 - **更新订阅：** 链接订阅点 **更新订阅**，也可以在 **设置 → 订阅更新** 开启定时更新。本地 YAML 则用 **替换文件**。
+- **订阅 UA：** 首次导入链接时，或在 **设置 → 订阅更新 → 订阅 UA** 中选择预设，默认为 `ClashMeta`。所有链接在校验、手动更新和定时更新时共用此值。要自定义 UA，请设置环境变量 `SUBSCR_UA` 并重建容器。该变量非空时，下拉框显示实际使用的值并锁定，其他设置仍可保存。清空该变量并重建容器后，恢复上次保存的预设。
 - **检查连接：** 在 **连接延时检测** 选择 **容器直连** 或 **代理规则**，再点 **重新检测**。两种检测都从容器发起，不是浏览器本机测速。
 
 [查看更多界面截图](screenshots/)

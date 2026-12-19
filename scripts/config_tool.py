@@ -2,6 +2,7 @@
 """Build a Clash configuration without editing YAML using regular expressions."""
 import argparse
 import json
+import os
 from pathlib import Path
 
 import yaml
@@ -61,9 +62,28 @@ def proxy_authentication(settings):
     return [f"{username}:{password}"] if username else []
 
 
-def validate_settings(settings):
+SUBSCRIPTION_UAS = (
+    "ClashMeta", "Clash.Meta", "mihomo", "clash-verge/v2.4.4", "FlClash",
+    "ClashforWindows/0.20.39", "ClashForAndroid/2.5.12", "Clash",
+)
+
+
+def subscription_user_agent(settings, saved_path=None):
     if not isinstance(settings, dict):
         raise ValueError("设置格式无效。")
+    value = settings.get("subscriptionUserAgent", "")
+    if os.environ.get("SUBSCR_UA"):
+        # The saved preset stays dormant until the environment override is removed.
+        previous = json.loads(Path(saved_path).read_text()) if saved_path else {}
+        if value != previous.get("subscriptionUserAgent", ""):
+            raise ValueError("订阅 UA 已由环境变量 SUBSCR_UA 指定，无法在 Portal 中修改。")
+    if value != "" and value not in SUBSCRIPTION_UAS:
+        raise ValueError("请选择预设的订阅 UA，自定义值请通过环境变量 SUBSCR_UA 设置。")
+    return value
+
+
+def validate_settings(settings, saved_path=None):
+    subscription_user_agent(settings, saved_path)
     minutes = settings.get("intervalMinutes")
     if (type(settings.get("autoEnabled")) is not bool or
             type(settings.get("builtinEnabled")) is not bool or
@@ -117,10 +137,18 @@ def main():
     parser.add_argument("--secret-file")
     parser.add_argument("--settings-file")
     parser.add_argument("--validate-settings")
+    parser.add_argument("--subscription-ua", type=Path)
+    parser.add_argument("--subscription-ua-options", action="store_true")
     args = parser.parse_args()
     try:
+        if args.subscription_ua_options:
+            print(json.dumps(SUBSCRIPTION_UAS))
+            return
+        if args.subscription_ua:
+            print(subscription_user_agent(json.loads(args.subscription_ua.read_text()), args.settings_file))
+            return
         if args.validate_settings:
-            validate_settings(json.loads(Path(args.validate_settings).read_text()))
+            validate_settings(json.loads(Path(args.validate_settings).read_text()), args.settings_file)
             return
         if not all((args.subscription, args.output, args.ports, args.secret_file)):
             parser.error("配置生成需要 subscription、output、ports 和 secret-file")
